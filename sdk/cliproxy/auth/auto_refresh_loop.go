@@ -26,8 +26,9 @@ type authAutoRefreshLoop struct {
 	index map[string]*refreshHeapItem
 	dirty map[string]struct{}
 
-	wakeCh chan struct{}
-	jobs   chan string
+	wakeCh            chan struct{}
+	jobs              chan string
+	nextClaudeRefresh time.Time // owned by the scheduling loop
 }
 
 func newAuthAutoRefreshLoop(manager *Manager, interval time.Duration, concurrency int) *authAutoRefreshLoop {
@@ -252,6 +253,7 @@ func (l *authAutoRefreshLoop) handleDueAuth(ctx context.Context, now time.Time, 
 	next, shouldSchedule := nextRefreshCheckAt(now, auth, l.interval)
 	shouldRefresh := manager.shouldRefresh(auth, now)
 	exec, _ := manager.executorLocked(executorKeyFromAuth(auth))
+	auth = auth.Clone()
 	manager.mu.RUnlock()
 
 	if !shouldSchedule {
@@ -269,6 +271,13 @@ func (l *authAutoRefreshLoop) handleDueAuth(ctx context.Context, now time.Time, 
 		return
 	}
 
+	if isClaudeOAuth(auth) && !claudeRefreshRejected(auth) {
+		if now.Before(l.nextClaudeRefresh) {
+			l.upsert(authID, l.nextClaudeRefresh)
+			return
+		}
+		l.nextClaudeRefresh = now.Add(claudeRefreshSpacing)
+	}
 	if !manager.markRefreshPending(authID, now) {
 		manager.mu.RLock()
 		auth = manager.auths[authID]
@@ -357,6 +366,15 @@ func nextRefreshCheckAt(now time.Time, auth *Auth, interval time.Duration) (time
 	if auth == nil {
 		return time.Time{}, false
 	}
+	if claudeRefreshRejected(auth) {
+		if expiry, ok := auth.AccessTokenExpirationTime(); ok && expiry.After(now) {
+			return expiry, true
+		}
+		if !auth.Unavailable {
+			return now, true
+		}
+		return time.Time{}, false
+	}
 	if hasUnauthorizedAuthFailure(auth) {
 		return time.Time{}, false
 	}
@@ -415,14 +433,14 @@ func nextRefreshCheckAt(now time.Time, auth *Auth, interval time.Duration) (time
 		return time.Time{}, false
 	}
 	if hasExpiry && !expiry.IsZero() {
-		dueAt := expiry.Add(-*lead)
+		dueAt := refreshDueAt(auth, expiry.Add(-*lead))
 		if !dueAt.After(now) {
 			return now, true
 		}
 		return dueAt, true
 	}
 	if !lastRefresh.IsZero() {
-		dueAt := lastRefresh.Add(*lead)
+		dueAt := refreshDueAt(auth, lastRefresh.Add(*lead))
 		if !dueAt.After(now) {
 			return now, true
 		}

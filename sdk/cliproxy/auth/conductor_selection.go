@@ -63,6 +63,8 @@ func (m *Manager) PluginSchedulerWantsAcrossPriorities() bool {
 	return m.pluginSchedulerWantsAcrossPrioritiesLocked()
 }
 
+// These strategies have scheduler fast paths. QuotaDeadlineSelector deliberately
+// uses the snapshot-based selector path so it can inspect response observations.
 func isBuiltInSelector(selector Selector) bool {
 	switch selector.(type) {
 	case *RoundRobinSelector, *WeightedRoundRobinSelector, *FillFirstSelector:
@@ -615,13 +617,14 @@ func (m *Manager) availableAuthsForRouteModelWithPriorityMode(auths []*Auth, pro
 
 // availableAuthsForSelector reports the candidates handed to priority-scoped consumers such as
 // the plugin scheduler, plus the candidates handed to the configured selector. Both are equal
-// unless session affinity or an across-priorities scheduler is active, in which case the selector
-// or scheduler additionally receives lower priority tiers.
+// unless session affinity, quota deadline routing, or an across-priorities scheduler is active.
+// Quota routing needs lower tiers so an exhausted observation can trigger priority failover.
 func (m *Manager) availableAuthsForSelector(selector Selector, auths []*Auth, provider, routeModel string, now time.Time) (priorityAuths, selectorAuths []*Auth, err error) {
 	_, sessionAffinity := selector.(*SessionAffinitySelector)
+	_, quotaDeadline := selector.(*QuotaDeadlineSelector)
 	schedulerAcross := m.pluginSchedulerWantsAcrossPrioritiesLocked()
 
-	if !sessionAffinity && !schedulerAcross {
+	if !sessionAffinity && !quotaDeadline && !schedulerAcross {
 		priorityAuths, err = m.availableAuthsForRouteModel(auths, provider, routeModel, now)
 		if err != nil {
 			return nil, nil, err
@@ -644,7 +647,7 @@ func (m *Manager) availableAuthsForSelector(selector Selector, auths []*Auth, pr
 		priorityAuths = highestPriorityAuths(allAuths)
 	}
 
-	if sessionAffinity {
+	if sessionAffinity || quotaDeadline {
 		selectorAuths = allAuths
 	} else {
 		selectorAuths = highestPriorityAuths(allAuths)
@@ -663,7 +666,11 @@ func selectorContextForAvailableAuths(ctx context.Context, selector Selector, ro
 	ctx = withWeightedSelectorStateModel(ctx, selector, routeModel)
 	if !isBuiltInSelector(selector) {
 		if _, sessionAffinity := selector.(*SessionAffinitySelector); !sessionAffinity {
-			return ctx
+			// Quota routing needs the route model for its state key, but availability
+			// was already checked against each credential's resolved upstream alias.
+			if _, deadline := selector.(*QuotaDeadlineSelector); !deadline {
+				return ctx
+			}
 		}
 	}
 	if ctx == nil {
@@ -1158,6 +1165,37 @@ func credentialRetryRoundStateEligible(lastErr *Error, quotaExceeded bool) bool 
 	return isCredentialRetryRoundStatus(statusCodeFromResult(lastErr))
 }
 
+// retryAvailabilityForSelectorLocked includes the same quota observation gate
+// as selection. Otherwise a quota-exhausted account with no runtime cooldown
+// causes immediate retry rounds while the usable accounts are still cooling.
+// The caller holds m.mu for reading.
+func (m *Manager) retryAvailabilityForSelectorLocked(auth *Auth, model string, now time.Time, providers []string) (bool, time.Time) {
+	eligible, next := retryRoundAvailabilityForAuth(auth, model, now)
+	if !eligible || auth.Provider != "claude" {
+		return eligible, next
+	}
+	for _, provider := range providers {
+		if strings.ToLower(strings.TrimSpace(provider)) != "claude" {
+			return eligible, next
+		}
+	}
+	selector := m.selector
+	for {
+		affinity, ok := selector.(*SessionAffinitySelector)
+		if !ok {
+			break
+		}
+		selector = affinity.fallback
+	}
+	if _, ok := selector.(*QuotaDeadlineSelector); ok {
+		_, _, quotaRecovery := quotaDeadlineScore(auth, now)
+		if quotaRecovery.After(next) {
+			next = quotaRecovery
+		}
+	}
+	return eligible, next
+}
+
 func (m *Manager) closestCooldownWait(providers []string, model string, attempt int, eligibility authSelectionEligibility, pinnedAuthID string, defaultRequestRetry int) (time.Duration, bool) {
 	return m.closestCooldownWaitWithAttempted(providers, model, attempt, eligibility, pinnedAuthID, defaultRequestRetry, 0, nil)
 }
@@ -1210,7 +1248,7 @@ func (m *Manager) closestCooldownWaitWithAttempted(providers []string, model str
 		if strings.TrimSpace(model) != "" {
 			checkModel = m.selectionModelForAuth(auth, model)
 		}
-		retryEligible, next := retryRoundAvailabilityForAuth(auth, checkModel, now)
+		retryEligible, next := m.retryAvailabilityForSelectorLocked(auth, checkModel, now, providers)
 		if !retryEligible {
 			continue
 		}
@@ -1302,7 +1340,7 @@ func (m *Manager) retryAllowed(attempt int, providers []string, model string, el
 		if strings.TrimSpace(model) != "" {
 			checkModel = m.selectionModelForAuth(auth, model)
 		}
-		if retryEligible, _ := retryRoundAvailabilityForAuth(auth, checkModel, now); retryEligible {
+		if retryEligible, _ := m.retryAvailabilityForSelectorLocked(auth, checkModel, now, providers); retryEligible {
 			return true
 		}
 	}
@@ -1446,7 +1484,8 @@ func isCredentialRetryRoundStatus(status int) bool {
 		http.StatusInternalServerError,
 		http.StatusBadGateway,
 		http.StatusServiceUnavailable,
-		http.StatusGatewayTimeout:
+		http.StatusGatewayTimeout,
+		529: // Anthropic overloaded_error
 		return true
 	default:
 		return false
@@ -1777,6 +1816,7 @@ func (m *Manager) pickNextLegacy(ctx context.Context, provider, model string, op
 	}
 	if !handled {
 		selectorCtx := selectorContextForAvailableAuths(ctx, selector, model)
+		selectorCtx = m.withQuotaRequestLoad(selectorCtx, selector)
 		selected, errPick = selector.Pick(selectorCtx, provider, selectionArgForSelector(selector, model), opts, selectorAuths)
 		if errPick != nil {
 			if isBuiltInSelector(selector) {
@@ -2111,6 +2151,7 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
 	}
 	if !handled {
 		selectorCtx := selectorContextForAvailableAuths(ctx, selector, model)
+		selectorCtx = m.withQuotaRequestLoad(selectorCtx, selector)
 		selected, errPick = selector.Pick(selectorCtx, "mixed", selectionArgForSelector(selector, model), opts, selectorAuths)
 		if errPick != nil {
 			if isBuiltInSelector(selector) {

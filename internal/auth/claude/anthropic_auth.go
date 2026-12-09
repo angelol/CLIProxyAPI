@@ -56,6 +56,17 @@ func (e *refreshHTTPError) Error() string {
 	return fmt.Sprintf("token refresh failed with status %d: %s", e.status, e.message)
 }
 
+// IsTerminalAuth identifies a rejected grant without mistaking 429/5xx for logout.
+func (e *refreshHTTPError) IsTerminalAuth() bool {
+	if e == nil || (e.status != http.StatusBadRequest && e.status != http.StatusUnauthorized) {
+		return false
+	}
+	var body struct {
+		Error string `json:"error"`
+	}
+	return json.Unmarshal([]byte(e.message), &body) == nil && body.Error == "invalid_grant"
+}
+
 func (e *refreshHTTPError) Retryable() bool {
 	return e != nil && e.retryable
 }
@@ -120,7 +131,9 @@ func isClaudeRefreshRetryable(err error) bool {
 	if errors.As(err, &httpErr) {
 		return httpErr.Retryable()
 	}
-	return true
+	// A transport error after sending a rotating-token POST has an unknown
+	// outcome. Let the outer scheduler back off instead of replaying it immediately.
+	return false
 }
 
 // tokenResponse represents the response structure from Anthropic's OAuth token endpoint.
@@ -635,6 +648,7 @@ func (o *ClaudeAuth) CreateTokenStorage(bundle *ClaudeAuthBundle) *ClaudeTokenSt
 //   - error: An error if all retry attempts fail
 func (o *ClaudeAuth) RefreshTokensWithRetry(ctx context.Context, refreshToken string, maxRetries int) (*ClaudeTokenData, error) {
 	var lastErr error
+	attempts := 0
 
 	for attempt := 0; attempt < maxRetries; attempt++ {
 		if attempt > 0 {
@@ -646,6 +660,7 @@ func (o *ClaudeAuth) RefreshTokensWithRetry(ctx context.Context, refreshToken st
 			}
 		}
 
+		attempts++
 		tokenData, err := o.RefreshTokens(ctx, refreshToken)
 		if err == nil {
 			return tokenData, nil
@@ -658,7 +673,7 @@ func (o *ClaudeAuth) RefreshTokensWithRetry(ctx context.Context, refreshToken st
 		}
 	}
 
-	return nil, fmt.Errorf("token refresh failed after %d attempts: %w", maxRetries, lastErr)
+	return nil, fmt.Errorf("token refresh failed after %d attempts: %w", attempts, lastErr)
 }
 
 // UpdateTokenStorage updates an existing token storage with new token data.
