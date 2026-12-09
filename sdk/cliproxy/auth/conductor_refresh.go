@@ -116,6 +116,9 @@ func (m *Manager) shouldRefresh(a *Auth, now time.Time) bool {
 	if a == nil {
 		return false
 	}
+	if claudeRefreshRejected(a) {
+		return !a.HasValidAccessToken(now) && !a.Unavailable
+	}
 	if hasUnauthorizedAuthFailure(a) {
 		return false
 	}
@@ -162,10 +165,10 @@ func (m *Manager) shouldRefresh(a *Auth, now time.Time) bool {
 		return false
 	}
 	if hasExpiry && !expiry.IsZero() {
-		return time.Until(expiry) <= *lead
+		return !refreshDueAt(a, expiry.Add(-*lead)).After(now)
 	}
 	if !lastRefresh.IsZero() {
-		return now.Sub(lastRefresh) >= *lead
+		return !refreshDueAt(a, lastRefresh.Add(*lead)).After(now)
 	}
 	return true
 }
@@ -342,7 +345,8 @@ func (m *Manager) markRefreshPending(id string, now time.Time) bool {
 }
 
 type authRefreshLock struct {
-	mu sync.Mutex
+	mu                       sync.Mutex
+	pendingBase, pendingAuth *Auth
 }
 
 func authAccessToken(auth *Auth) string {
@@ -528,6 +532,7 @@ func (m *Manager) refreshAuthForRequest(ctx context.Context, id, failedAccessTok
 		// Use the same effective provider key as request execution so OpenAI-compat
 		// auths registered under namespaced keys still resolve for refresh.
 		exec, _ = m.executorLocked(executorKeyFromAuth(auth))
+		auth = auth.Clone()
 	}
 	m.mu.RUnlock()
 	if auth == nil || exec == nil {
@@ -542,7 +547,42 @@ func (m *Manager) refreshAuthForRequest(ctx context.Context, id, failedAccessTok
 	}
 
 	base := auth.Clone()
-	updated, err := exec.Refresh(ctx, base.Clone())
+	var updated *Auth
+	var err error
+	if lock.pendingAuth != nil {
+		if CredentialsChanged(lock.pendingBase, auth) {
+			// A newer login/removal supersedes the unsaved rotation.
+			lock.pendingBase, lock.pendingAuth = nil, nil
+			return auth.Clone(), nil
+		}
+		// A reload of the same old grant must not discard its unsaved replacement.
+		// A genuinely newer login has different credentials and was handled above.
+		lock.pendingBase.RegistrationEpoch = auth.RegistrationEpoch
+		lock.pendingAuth.RegistrationEpoch = auth.RegistrationEpoch
+		updated = MergeRefreshedAuth(lock.pendingBase, auth, lock.pendingAuth)
+	} else {
+		if claudeRefreshRejected(auth) {
+			m.markClaudeRefreshRejected(id, auth, time.Now())
+			return nil, reauthenticationError()
+		}
+		if protector, ok := exec.(interface {
+			BeginRefresh(context.Context) (func(), error)
+		}); ok {
+			var release func()
+			release, err = protector.BeginRefresh(ctx)
+			if err == nil {
+				defer release()
+			}
+		}
+		if err == nil {
+			updated, err = exec.Refresh(ctx, base.Clone())
+		}
+	}
+	if isClaudeOAuth(auth) && IsTerminalAuthError(err) {
+		m.markClaudeRefreshRejected(id, base, time.Now())
+		log.Warnf("Claude reauthentication required for %s: upstream rejected refresh grant", id)
+		return nil, reauthenticationError()
+	}
 	if err != nil && errors.Is(err, context.Canceled) {
 		log.Debugf("refresh canceled for %s, %s", auth.Provider, auth.ID)
 		return nil, err
@@ -550,6 +590,17 @@ func (m *Manager) refreshAuthForRequest(ctx context.Context, id, failedAccessTok
 	log.Debugf("refreshed %s, %s, %v", auth.Provider, auth.ID, err)
 	now := time.Now()
 	if err != nil {
+		if retry := retryAfterFromError(err); isClaudeOAuth(auth) && retry != nil {
+			m.mu.Lock()
+			if current := m.auths[id]; current != nil && current.RegistrationEpoch == base.RegistrationEpoch && !CredentialsChanged(base, current) {
+				current = current.Clone()
+				current.NextRefreshAfter = now.Add(*retry)
+				m.auths[id] = current
+			}
+			m.mu.Unlock()
+			m.queueRefreshReschedule(id)
+			return nil, err
+		}
 		unauthorized := isUnauthorizedError(err)
 		shouldReschedule := false
 		m.mu.Lock()
@@ -618,14 +669,24 @@ func (m *Manager) refreshAuthForRequest(ctx context.Context, id, failedAccessTok
 	if m.shouldRefresh(updated, now) {
 		updated.NextRefreshAfter = now.Add(refreshIneffectiveBackoff)
 	}
-	saved, errUpdate := m.UpdateRefreshedAuth(ctx, base, updated)
+	persistCtx := ctx
+	if isClaudeOAuth(base) {
+		persistCtx = context.WithoutCancel(ctx)
+	}
+	saved, errUpdate := m.UpdateRefreshedAuth(persistCtx, base, updated)
 	if errUpdate != nil {
-		log.Debugf("persist refreshed auth %s (%s) failed: %v", auth.Provider, auth.ID, errUpdate)
+		if isClaudeOAuth(base) {
+			lock.pendingBase, lock.pendingAuth = base.Clone(), updated.Clone()
+			m.markRefreshSavePending(base, now, errUpdate)
+		} else {
+			log.Warnf("persist refreshed auth %s (%s) failed: %s", auth.Provider, auth.ID, safeErrorDiagnosticForLog(errUpdate))
+		}
 		return nil, errUpdate
 	}
 	if saved == nil {
 		return nil, fmt.Errorf("auth %s not found", id)
 	}
+	lock.pendingBase, lock.pendingAuth = nil, nil
 	targetAuth := saved
 	supportedModels, regEpoch := registry.GetGlobalRegistry().GetModelsAndEpochForClient(id)
 	projections := make([]registry.ClientModelProjection, 0, len(supportedModels))

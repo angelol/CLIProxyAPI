@@ -95,6 +95,7 @@ func (m *Manager) Register(ctx context.Context, auth *Auth) (*Auth, error) {
 		auth.CreatedAt = now
 	}
 	auth.UpdatedAt = now
+	restoreClaudeRefreshRejection(auth, now)
 	cooldownStateChanged := normalizeModelStates(auth)
 	if m.cooldownDisabledForAuth(auth) || auth.Disabled || auth.Status == StatusDisabled {
 		cooldownStateChanged = clearCooldownStateForAuth(auth, now) || cooldownStateChanged
@@ -244,19 +245,25 @@ func (m *Manager) updateInternal(ctx context.Context, base, auth *Auth, mode upd
 	}
 	now := time.Now()
 	auth.UpdatedAt = now
+	restoreClaudeRefreshRejection(auth, now)
 	cooldownStateChanged = normalizeModelStates(auth) || cooldownStateChanged
 	if m.cooldownDisabledForAuth(auth) || auth.Disabled || auth.Status == StatusDisabled {
 		cooldownStateChanged = clearCooldownStateForAuth(auth, now) || cooldownStateChanged
 	}
 	auth.EnsureIndex()
-	// A minted Meta key must reach the configured store before requests can use it.
+	// Minted Meta keys and rotated Claude tokens must reach the store before use.
 	// Keep the epoch check, save and installation together so a concurrent reload
 	// or removal cannot let an obsolete mint overwrite the credential on disk.
 	persistMetaMint := (mode == updateModePrepare || mode == updateModeRefresh) && strings.EqualFold(strings.TrimSpace(auth.Provider), "meta")
-	if persistMetaMint {
-		if errPersist := m.persist(ctx, auth); errPersist != nil {
+	persistBeforeInstall := persistMetaMint || (mode == updateModeRefresh && strings.EqualFold(auth.Provider, "claude"))
+	if persistBeforeInstall {
+		persistCtx := ctx
+		if strings.EqualFold(auth.Provider, "claude") {
+			persistCtx = context.WithValue(ctx, skipPersistContextKey{}, false)
+		}
+		if errPersist := m.persist(persistCtx, auth); errPersist != nil {
 			m.mu.Unlock()
-			return nil, fmt.Errorf("persist meta auth: %w", errPersist)
+			return nil, fmt.Errorf("persist refreshed auth: %w", errPersist)
 		}
 	}
 	authClone := auth.Clone()
@@ -270,7 +277,7 @@ func (m *Manager) updateInternal(ctx context.Context, base, auth *Auth, mode upd
 	}
 	m.structuralEpoch.Add(1)
 	m.queueRefreshReschedule(auth.ID)
-	if !persistMetaMint {
+	if !persistBeforeInstall {
 		_ = m.persist(ctx, auth)
 	}
 	m.hook.OnAuthUpdated(ctx, auth.Clone())
@@ -381,6 +388,7 @@ func (m *Manager) Load(ctx context.Context) error {
 		m.authEpochs[auth.ID] = max(m.authEpochs[auth.ID], auth.RegistrationEpoch) + 1
 		auth.RegistrationEpoch = m.authEpochs[auth.ID]
 		auth.Generation = 1
+		restoreClaudeRefreshRejection(auth, time.Now())
 		m.auths[auth.ID] = auth.Clone()
 	}
 
@@ -453,13 +461,14 @@ func (m *Manager) persist(ctx context.Context, auth *Auth) error {
 		if auth.RegistrationEpoch < pLock.lastEpoch || (auth.RegistrationEpoch == pLock.lastEpoch && auth.Generation < pLock.lastGeneration) {
 			return nil
 		}
+		if !shouldSkipPersist(ctx) {
+			if _, err := m.store.Save(ctx, auth); err != nil {
+				return err
+			}
+		}
 		pLock.lastEpoch = auth.RegistrationEpoch
 		pLock.lastGeneration = auth.Generation
-		if shouldSkipPersist(ctx) {
-			return nil
-		}
-		_, err := m.store.Save(ctx, auth)
-		return err
+		return nil
 	}
 
 	if shouldSkipPersist(ctx) {
